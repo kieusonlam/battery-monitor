@@ -2,7 +2,7 @@
 
 Battery percentage on the Windows 11 taskbar, with Lenovo's charging modes one click away.
 Built on the same frame as [Taskbar Monitor](https://github.com/kieusonlam/taskbar-monitor): one
-native Rust exe (~200 KB), Win32 + GDI, no installer. The only network use is the update check
+native Rust exe (~340 KB), Win32 + GDI, no installer. The only network use is the update check
 against this repository's releases.
 
 ![bar](docs/bar.png)
