@@ -9,8 +9,10 @@ mod gdi;
 mod lenovo;
 mod overlay;
 mod popup;
+mod update;
 
 use std::cell::{Cell, RefCell};
+use std::time::Duration;
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
@@ -62,14 +64,48 @@ unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND,
     }
 }
 
+/// `battery-monitor.exe --update`: headless update (for scripts and mass deployment).
+/// Exit code: 0 = already up to date, 10 = updated, 1 = error.
+fn update_cli() -> ! {
+    let code = match update::latest_tag() {
+        Ok(tag) if update::is_newer(&tag) => match update::apply(&tag) {
+            Ok(()) => 10,
+            Err(_) => 1,
+        },
+        Ok(_) => 0,
+        Err(_) => 1,
+    };
+    std::process::exit(code)
+}
+
+/// Hold the single-instance lock. After a self-update the new version waits for the old one to exit (up to 10 s).
+unsafe fn single_instance(wait: bool) -> Option<HANDLE> {
+    for _ in 0..50 {
+        let h = CreateMutexW(None, true, w!("Local\\BatteryMonitor.SingleInstance")).ok()?;
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return Some(h);
+        }
+        let _ = CloseHandle(h);
+        if !wait {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    None
+}
+
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--update") {
+        update_cli();
+    }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        let _instance = CreateMutexW(None, true, w!("Local\\BatteryMonitor.SingleInstance"))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let Some(_instance) = single_instance(args.iter().any(|a| a == "--after-update")) else {
             return Ok(());
-        }
+        };
+        update::cleanup();
         i18n::init();
 
         let mut monitor = Monitor::new();

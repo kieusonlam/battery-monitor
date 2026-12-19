@@ -2,7 +2,8 @@
 
 Battery percentage on the Windows 11 taskbar, with Lenovo's charging modes one click away.
 Built on the same frame as [Taskbar Monitor](https://github.com/kieusonlam/taskbar-monitor): one
-native Rust exe (~200 KB), Win32 + GDI, no installer, no network.
+native Rust exe (~200 KB), Win32 + GDI, no installer. The only network use is the update check
+against this repository's releases.
 
 ![bar](docs/bar.png)
 
@@ -18,6 +19,10 @@ from the latest release, put it anywhere and run it. Right-click the bar → Sta
   detail panel or the right-click menu. It's the same setting as in Lenovo Vantage, so changing it in
   either place shows in both.
 - Sits next to Taskbar Monitor's bar when both run. Hides for fullscreen apps. English / Tiếng Việt.
+- **Updates itself** from GitHub Releases: it checks 15 seconds after start and then once a day; a
+  blue dot on the bar means a new version is out, and the first item of the right-click menu installs
+  it. `battery-monitor.exe --update` does the same without the UI (exit code 0 = up to date,
+  10 = updated, 1 = error).
 
 ![popup](docs/popup-en.png)
 

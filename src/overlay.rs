@@ -14,7 +14,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use windows::core::{s, w, Result, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -31,7 +31,7 @@ use crate::battery::Snapshot;
 use crate::gdi::{px, rgb, round_corners, Canvas, Font};
 use crate::i18n::{self, Choice};
 use crate::lenovo::{ChargeMode, MODES};
-use crate::{autostart, popup, with_monitor, with_monitor_mut};
+use crate::{autostart, popup, update, with_monitor, with_monitor_mut};
 
 const CLASS: PCWSTR = w!("BatteryMonitor.Overlay");
 const TITLE: PCWSTR = w!("Battery Monitor");
@@ -46,6 +46,20 @@ const ID_POS_RIGHT: usize = 130;
 const ID_POS_LEFT: usize = 131;
 const ID_MODE: usize = 140; // + index into MODES
 const MA_NOACTIVATE: isize = 3;
+const TIMER_UPDATE: usize = 2;
+const ID_UPDATE: usize = 103;
+/// wParam: 0 = up to date, 1 = update available, 2 = error. lParam: 1 if the user asked for the check.
+const WM_APP_CHECKED: u32 = WM_APP + 1;
+/// wParam: 1 = exe replaced, 0 = error.
+const WM_APP_APPLIED: u32 = WM_APP + 2;
+const UPDATE_FIRST_CHECK_MS: u32 = 15_000;
+const UPDATE_INTERVAL_MS: u32 = 24 * 60 * 60 * 1000;
+const UPDATE_DOT: COLORREF = rgb(0x4f, 0xa3, 0xff);
+
+/// Tag of a release newer than the running one, if any. Written by the checker thread, read on the UI thread.
+static LATEST: Mutex<Option<String>> = Mutex::new(None);
+static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+static UPDATING: AtomicBool = AtomicBool::new(false);
 /// Set before destroying the bar on purpose. Otherwise its destruction came from the taskbar (its
 /// owner) going away with Explorer, and the bar is recreated instead of quitting.
 static QUITTING: AtomicBool = AtomicBool::new(false);
@@ -173,6 +187,7 @@ pub unsafe fn create(hinst: HINSTANCE) -> Result<HWND> {
     round_corners(hwnd, DWMWCP_ROUNDSMALL);
     TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
     SetTimer(Some(hwnd), TIMER_TICK, 1000, None);
+    SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_FIRST_CHECK_MS, None);
     appbar(hwnd, ABM_NEW);
     Ok(hwnd)
 }
@@ -225,6 +240,101 @@ pub fn set_mode(m: ChargeMode) {
     unsafe {
         let _ = InvalidateRect(Some(crate::OVERLAY.get()), None, false);
     }
+}
+
+fn latest() -> Option<String> {
+    LATEST.lock().ok()?.clone()
+}
+
+/// Ask GitHub on a worker thread and report back with WM_APP_CHECKED.
+fn check_async(hwnd: HWND, manual: bool) {
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let code = match update::latest_tag() {
+            Ok(tag) if update::is_newer(&tag) => {
+                *LATEST.lock().unwrap() = Some(tag);
+                1
+            }
+            Ok(_) => 0,
+            Err(e) => {
+                *LAST_ERROR.lock().unwrap() = e;
+                2
+            }
+        };
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as _)), WM_APP_CHECKED, WPARAM(code), LPARAM(manual as isize));
+        }
+    });
+}
+
+/// Download and replace the exe on a worker thread and report back with WM_APP_APPLIED.
+fn apply_async(hwnd: HWND, tag: String) {
+    if UPDATING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let ok = match update::apply(&tag) {
+            Ok(()) => 1,
+            Err(e) => {
+                *LAST_ERROR.lock().unwrap() = e;
+                0
+            }
+        };
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as _)), WM_APP_APPLIED, WPARAM(ok), LPARAM(0));
+        }
+    });
+}
+
+unsafe fn on_checked(hwnd: HWND, code: usize, manual: bool) {
+    let _ = InvalidateRect(Some(hwnd), None, false);
+    if !manual {
+        return;
+    }
+    let v = update::VERSION;
+    match code {
+        1 => {
+            let tag = latest().unwrap_or_default();
+            let text = tr!(
+                format!("Version {tag} is available (current v{v}).\n\nUpdate now?"),
+                format!("Có bản mới {tag} (đang dùng v{v}).\n\nCập nhật ngay?"),
+            );
+            if message(&text, MB_YESNO | MB_ICONQUESTION) == IDYES {
+                apply_async(hwnd, tag);
+            }
+        }
+        0 => {
+            let text = tr!(
+                format!("You're on the latest version (v{v})."),
+                format!("Bạn đang dùng bản mới nhất (v{v})."),
+            );
+            message(&text, MB_OK | MB_ICONINFORMATION);
+        }
+        _ => {
+            let e = LAST_ERROR.lock().map(|e| e.clone()).unwrap_or_default();
+            let text = tr!(
+                format!("Couldn't check for updates.\n\n{e}"),
+                format!("Không kiểm tra được cập nhật.\n\n{e}"),
+            );
+            message(&text, MB_OK | MB_ICONWARNING);
+        }
+    }
+}
+
+unsafe fn on_applied(hwnd: HWND, ok: bool) {
+    UPDATING.store(false, Ordering::SeqCst);
+    if !ok {
+        let e = LAST_ERROR.lock().map(|e| e.clone()).unwrap_or_default();
+        let text = tr!(format!("Update failed.\n\n{e}"), format!("Cập nhật thất bại.\n\n{e}"));
+        message(&text, MB_OK | MB_ICONWARNING);
+        return;
+    }
+    // The exe has been replaced: start the new version (it waits for this one to exit before taking the single-instance lock)
+    if let Some(exe) = update::exe_path() {
+        let _ = std::process::Command::new(exe).arg("--after-update").spawn();
+    }
+    quit(hwnd);
 }
 
 struct Layout {
@@ -507,6 +617,11 @@ unsafe fn paint(hwnd: HWND) {
         }
         x = right + l.gap;
     }
+    if latest().is_some() {
+        // Update-available dot
+        let d = px(6.0, scale);
+        c.dot(c.w - d - px(4.0, scale), px(4.0, scale), d, UPDATE_DOT);
+    }
     c.blit(hdc);
     let _ = EndPaint(hwnd, &ps);
 }
@@ -518,6 +633,17 @@ unsafe fn context_menu(hwnd: HWND) {
         let _ = AppendMenuW(m, flags, id, &HSTRING::from(text));
     };
     let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+    let latest = latest();
+    let v = update::VERSION;
+    let update_label = match &latest {
+        Some(tag) => tr!(
+            format!("Update to {tag} (current v{v})"),
+            format!("Cập nhật lên {tag} (đang dùng v{v})"),
+        ),
+        None => tr!(format!("Check for updates (v{v})"), format!("Kiểm tra cập nhật (v{v})")),
+    };
+    item(menu, MF_STRING, ID_UPDATE, &update_label);
+    item(menu, MF_SEPARATOR, 0, "");
     let (lenovo, mode) = with_monitor(|m| (m.lenovo(), m.snap.mode)).unwrap_or((false, None));
     if lenovo {
         if let Ok(sub) = CreatePopupMenu() {
@@ -561,7 +687,6 @@ unsafe fn context_menu(hwnd: HWND) {
         item(menu, MF_POPUP, sub.0 as usize, tr!("Language", "Ngôn ngữ"));
     }
     item(menu, MF_SEPARATOR, 0, "");
-    item(menu, MF_STRING | MF_GRAYED, 0, &format!("Battery Monitor v{}", env!("CARGO_PKG_VERSION")));
     item(menu, MF_STRING, ID_EXIT, tr!("Exit", "Thoát"));
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -581,6 +706,10 @@ unsafe fn context_menu(hwnd: HWND) {
     );
     let _ = DestroyMenu(menu);
     match cmd.0 as usize {
+        ID_UPDATE => match latest {
+            Some(tag) => apply_async(hwnd, tag),
+            None => check_async(hwnd, true),
+        },
         ID_AUTOSTART
             if !autostart::set(!autostart::enabled()) => {
                 message(
@@ -617,6 +746,15 @@ unsafe fn context_menu(hwnd: HWND) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER if wp.0 == TIMER_TICK => crate::tick(),
+        WM_TIMER if wp.0 == TIMER_UPDATE => {
+            // First check after 15 seconds, then once a day
+            SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_INTERVAL_MS, None);
+            if latest().is_none() {
+                check_async(hwnd, false);
+            }
+        }
+        WM_APP_CHECKED => on_checked(hwnd, wp.0, lp.0 != 0),
+        WM_APP_APPLIED => on_applied(hwnd, wp.0 != 0),
         WM_PAINT => paint(hwnd),
         WM_ERASEBKGND => return LRESULT(1),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE),
